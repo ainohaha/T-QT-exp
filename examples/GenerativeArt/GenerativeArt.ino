@@ -1,407 +1,481 @@
-// Generative Art for T-QT Pro
-// Left button: Switch art mode
-// Right button: Randomize/reset current pattern
-// Long press left: Sleep mode
+/*
+ * Generative Eye - Interactive Art for T-QT
+ *
+ * Abstract organic iris with radial fibers and pulsing pupil
+ * Inspired by macro iris photography / sea anemone aesthetics
+ *
+ * Hardware: LilyGo T-QT Pro (ESP32-S3, GC9A01 128x128)
+ */
 
 #include <TFT_eSPI.h>
-#include <OneButton.h>
+#include <SPI.h>
+#include "OneButton.h"
 
-#define SCREEN_WIDTH  128
-#define SCREEN_HEIGHT 128
-
-#define PIN_BTN_L     0
-#define PIN_BTN_R     47
-#define PIN_LCD_BL    10
-
+// Display
 TFT_eSPI tft = TFT_eSPI();
-OneButton btnLeft(PIN_BTN_L, true);
-OneButton btnRight(PIN_BTN_R, true);
+TFT_eSprite spr = TFT_eSprite(&tft);
 
-// Art modes
-enum ArtMode {
-  MODE_PLASMA,
-  MODE_PARTICLES,
-  MODE_MATRIX,
-  MODE_SPIROGRAPH,
-  MODE_WAVES,
-  MODE_COUNT
+// Screen dimensions
+#define SCREEN_W 128
+#define SCREEN_H 128
+#define CENTER_X 64
+#define CENTER_Y 64
+
+// Button pins
+#define PIN_BTN_L 0
+#define PIN_BTN_R 47
+
+// Buttons
+OneButton btnLeft(PIN_BTN_L, true, true);
+OneButton btnRight(PIN_BTN_R, true, true);
+
+// Colors
+#define COL_BLACK       0x0000
+#define COL_WHITE       0xFFFF
+#define COL_CYAN_DARK   0x3B6C
+#define COL_CYAN_MID    0x5D12
+#define COL_CYAN_LIGHT  0x7F18
+#define COL_CYAN_PALE   0xAFBF
+#define COL_ORANGE      0xFB80
+#define COL_ORANGE_DARK 0xC240
+#define COL_RED_DARK    0x9000
+
+// Fiber parameters
+#define NUM_RINGS 12
+#define BASE_FIBERS 16
+#define MAX_FIBERS 400
+
+struct Fiber {
+  float angle;
+  float length;
+  float phase;
+  int ring;
 };
 
-ArtMode currentMode = MODE_PLASMA;
-uint32_t frameCount = 0;
-bool needsReset = true;
+Fiber fibers[MAX_FIBERS];
+int numFibers = 0;
 
-// Particle system
-#define MAX_PARTICLES 40
-struct Particle {
-  float x, y;
-  float vx, vy;
-  uint16_t color;
-  uint8_t life;
+float pupilRadius = 18;
+float pupilTargetRadius = 18;
+float pupilPhase = 0;
+
+unsigned long lastFrameTime = 0;
+float animTime = 0;
+
+unsigned long lastGlitchTime = 0;
+#define GLITCH_INTERVAL 10000
+bool isGlitching = false;
+unsigned long glitchStartTime = 0;
+#define GLITCH_DURATION 800
+
+enum DisplayState {
+  STATE_EYE,
+  STATE_DIGITAL,
+  STATE_HUMANITY,
+  STATE_FADE_OUT
 };
-Particle particles[MAX_PARTICLES];
+DisplayState currentState = STATE_EYE;
+unsigned long stateStartTime = 0;
+#define TEXT_DISPLAY_TIME 3000
+#define FADE_DURATION 500
 
-// Matrix rain
-#define MATRIX_COLS 16
-uint8_t matrixY[MATRIX_COLS];
-uint8_t matrixSpeed[MATRIX_COLS];
+int textAnimFrame = 0;
+unsigned long lastTextAnimTime = 0;
 
-// Spirograph parameters
-float spiroAngle = 0;
-float spiroR1, spiroR2, spiroD;
-uint16_t spiroColor;
+const char glitchChars[] = "01!@#$%^&*<>[]{}|/\\~`";
+const int numGlitchChars = sizeof(glitchChars) - 1;
 
-// Wave parameters
-float waveOffset = 0;
-uint8_t waveHue = 0;
-
-// Color utilities
-uint16_t hsvToRgb565(uint8_t h, uint8_t s, uint8_t v) {
-  uint8_t r, g, b;
-  uint8_t region = h / 43;
-  uint8_t remainder = (h - (region * 43)) * 6;
-  uint8_t p = (v * (255 - s)) >> 8;
-  uint8_t q = (v * (255 - ((s * remainder) >> 8))) >> 8;
-  uint8_t t = (v * (255 - ((s * (255 - remainder)) >> 8))) >> 8;
-
-  switch (region) {
-    case 0:  r = v; g = t; b = p; break;
-    case 1:  r = q; g = v; b = p; break;
-    case 2:  r = p; g = v; b = t; break;
-    case 3:  r = p; g = q; b = v; break;
-    case 4:  r = t; g = p; b = v; break;
-    default: r = v; g = p; b = q; break;
-  }
-  return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
-}
-
-// Fast plasma calculation
-uint8_t plasma(int x, int y, uint32_t t) {
-  int v = 128 + (sin16((x << 9) + t * 100) >> 9);
-  v += 128 + (sin16((y << 9) + t * 120) >> 9);
-  v += 128 + (sin16(((x + y) << 8) + t * 80) >> 9);
-  v += 128 + (sin16((sqrt(x * x + y * y) * 400) + t * 150) >> 9);
-  return v >> 2;
-}
-
-// Sin16 returns -32768 to 32767
-int16_t sin16(uint16_t theta) {
-  static const int16_t sinTable[65] = {
-    0, 3212, 6393, 9512, 12539, 15446, 18204, 20787,
-    23170, 25329, 27245, 28898, 30273, 31356, 32137, 32609,
-    32767, 32609, 32137, 31356, 30273, 28898, 27245, 25329,
-    23170, 20787, 18204, 15446, 12539, 9512, 6393, 3212,
-    0, -3212, -6393, -9512, -12539, -15446, -18204, -20787,
-    -23170, -25329, -27245, -28898, -30273, -31356, -32137, -32609,
-    -32767, -32609, -32137, -31356, -30273, -28898, -27245, -25329,
-    -23170, -20787, -18204, -15446, -12539, -9512, -6393, -3212, 0
-  };
-  uint8_t idx = (theta >> 10) & 0x3F;
-  return sinTable[idx];
-}
-
-// Initialize particles
-void initParticles() {
-  for (int i = 0; i < MAX_PARTICLES; i++) {
-    particles[i].x = SCREEN_WIDTH / 2;
-    particles[i].y = SCREEN_HEIGHT / 2;
-    float angle = random(360) * PI / 180.0;
-    float speed = random(10, 30) / 10.0;
-    particles[i].vx = cos(angle) * speed;
-    particles[i].vy = sin(angle) * speed;
-    particles[i].color = hsvToRgb565(random(256), 255, 255);
-    particles[i].life = random(50, 150);
-  }
-}
-
-// Initialize matrix
-void initMatrix() {
-  for (int i = 0; i < MATRIX_COLS; i++) {
-    matrixY[i] = random(SCREEN_HEIGHT);
-    matrixSpeed[i] = random(2, 6);
-  }
-}
-
-// Initialize spirograph
-void initSpirograph() {
-  spiroR1 = random(20, 50);
-  spiroR2 = random(5, 20);
-  spiroD = random(5, 15);
-  spiroAngle = 0;
-  spiroColor = hsvToRgb565(random(256), 255, 255);
-  tft.fillScreen(TFT_BLACK);
-}
-
-// Draw plasma
-void drawPlasma() {
-  for (int y = 0; y < SCREEN_HEIGHT; y += 2) {
-    for (int x = 0; x < SCREEN_WIDTH; x += 2) {
-      uint8_t p = plasma(x, y, frameCount);
-      uint16_t color = hsvToRgb565(p + (frameCount >> 1), 255, 200);
-      tft.fillRect(x, y, 2, 2, color);
-    }
-  }
-}
-
-// Draw particles
-void drawParticles() {
-  tft.fillScreen(TFT_BLACK);
-
-  for (int i = 0; i < MAX_PARTICLES; i++) {
-    // Erase old position (already done with fillScreen)
-
-    // Update position
-    particles[i].x += particles[i].vx;
-    particles[i].y += particles[i].vy;
-
-    // Add gravity and slight attraction to center
-    float cx = SCREEN_WIDTH / 2 - particles[i].x;
-    float cy = SCREEN_HEIGHT / 2 - particles[i].y;
-    float dist = sqrt(cx * cx + cy * cy);
-    if (dist > 1) {
-      particles[i].vx += cx / dist * 0.05;
-      particles[i].vy += cy / dist * 0.05;
-    }
-
-    // Boundary bounce
-    if (particles[i].x < 0 || particles[i].x >= SCREEN_WIDTH) {
-      particles[i].vx *= -0.8;
-      particles[i].x = constrain(particles[i].x, 0, SCREEN_WIDTH - 1);
-    }
-    if (particles[i].y < 0 || particles[i].y >= SCREEN_HEIGHT) {
-      particles[i].vy *= -0.8;
-      particles[i].y = constrain(particles[i].y, 0, SCREEN_HEIGHT - 1);
-    }
-
-    // Update life and color
-    particles[i].life--;
-    if (particles[i].life == 0) {
-      particles[i].x = SCREEN_WIDTH / 2;
-      particles[i].y = SCREEN_HEIGHT / 2;
-      float angle = random(360) * PI / 180.0;
-      float speed = random(15, 35) / 10.0;
-      particles[i].vx = cos(angle) * speed;
-      particles[i].vy = sin(angle) * speed;
-      particles[i].color = hsvToRgb565(random(256), 255, 255);
-      particles[i].life = random(50, 150);
-    }
-
-    // Draw particle with trail effect
-    int size = 2 + (particles[i].life > 100 ? 2 : 0);
-    tft.fillCircle((int)particles[i].x, (int)particles[i].y, size, particles[i].color);
-  }
-}
-
-// Draw matrix rain
-void drawMatrix() {
-  // Fade effect
-  for (int y = 0; y < SCREEN_HEIGHT; y += 4) {
-    for (int x = 0; x < SCREEN_WIDTH; x += 4) {
-      uint16_t c = tft.readPixel(x, y);
-      // Dim the pixel
-      uint8_t r = ((c >> 11) & 0x1F) >> 1;
-      uint8_t g = ((c >> 5) & 0x3F) >> 1;
-      uint8_t b = (c & 0x1F) >> 1;
-      tft.fillRect(x, y, 4, 4, (r << 11) | (g << 5) | b);
-    }
-  }
-
-  // Draw new rain drops
-  int colWidth = SCREEN_WIDTH / MATRIX_COLS;
-  for (int i = 0; i < MATRIX_COLS; i++) {
-    int x = i * colWidth + colWidth / 2;
-
-    // Draw bright head
-    tft.fillRect(x - 2, matrixY[i], 4, 4, TFT_WHITE);
-
-    // Draw trail
-    for (int t = 1; t < 6; t++) {
-      int ty = matrixY[i] - t * 5;
-      if (ty >= 0) {
-        uint8_t brightness = 255 - t * 40;
-        uint16_t trailColor = tft.color565(0, brightness, 0);
-        tft.fillRect(x - 1, ty, 2, 4, trailColor);
-      }
-    }
-
-    // Update position
-    matrixY[i] += matrixSpeed[i];
-    if (matrixY[i] >= SCREEN_HEIGHT + 30) {
-      matrixY[i] = -10;
-      matrixSpeed[i] = random(2, 7);
-    }
-  }
-}
-
-// Draw spirograph
-void drawSpirograph() {
-  float cx = SCREEN_WIDTH / 2;
-  float cy = SCREEN_HEIGHT / 2;
-
-  for (int i = 0; i < 50; i++) {
-    float t = spiroAngle + i * 0.01;
-    float x = cx + (spiroR1 - spiroR2) * cos(t) + spiroD * cos((spiroR1 - spiroR2) / spiroR2 * t);
-    float y = cy + (spiroR1 - spiroR2) * sin(t) - spiroD * sin((spiroR1 - spiroR2) / spiroR2 * t);
-
-    if (x >= 0 && x < SCREEN_WIDTH && y >= 0 && y < SCREEN_HEIGHT) {
-      uint16_t color = hsvToRgb565((uint8_t)(t * 10) + frameCount, 255, 255);
-      tft.drawPixel((int)x, (int)y, color);
-    }
-  }
-  spiroAngle += 0.05;
-
-  // Slowly fade to add trail effect
-  if (frameCount % 100 == 0) {
-    for (int y = 0; y < SCREEN_HEIGHT; y += 8) {
-      for (int x = 0; x < SCREEN_WIDTH; x += 8) {
-        uint16_t c = tft.readPixel(x, y);
-        uint8_t r = ((c >> 11) & 0x1F);
-        uint8_t g = ((c >> 5) & 0x3F);
-        uint8_t b = (c & 0x1F);
-        if (r > 0) r--;
-        if (g > 0) g--;
-        if (b > 0) b--;
-        tft.fillRect(x, y, 8, 8, (r << 11) | (g << 5) | b);
-      }
-    }
-  }
-}
-
-// Draw waves
-void drawWaves() {
-  for (int x = 0; x < SCREEN_WIDTH; x++) {
-    for (int y = 0; y < SCREEN_HEIGHT; y++) {
-      float wave1 = sin((x * 0.1) + waveOffset) * 20;
-      float wave2 = sin((y * 0.1) + waveOffset * 0.7) * 20;
-      float wave3 = sin(((x + y) * 0.05) + waveOffset * 1.3) * 15;
-
-      float combined = wave1 + wave2 + wave3;
-      uint8_t hue = waveHue + (uint8_t)(combined + 128);
-      uint16_t color = hsvToRgb565(hue, 255, 180 + (uint8_t)(combined * 0.5));
-
-      tft.drawPixel(x, y, color);
-    }
-  }
-  waveOffset += 0.15;
-  waveHue += 1;
-}
-
-// Button callbacks
-void onLeftClick() {
-  currentMode = (ArtMode)((currentMode + 1) % MODE_COUNT);
-  needsReset = true;
-
-  // Show mode name briefly
-  tft.fillScreen(TFT_BLACK);
-  tft.setTextColor(TFT_WHITE);
-  tft.setTextSize(1);
-  tft.setCursor(10, 55);
-
-  switch (currentMode) {
-    case MODE_PLASMA:     tft.print("PLASMA"); break;
-    case MODE_PARTICLES:  tft.print("PARTICLES"); break;
-    case MODE_MATRIX:     tft.print("MATRIX"); break;
-    case MODE_SPIROGRAPH: tft.print("SPIROGRAPH"); break;
-    case MODE_WAVES:      tft.print("WAVES"); break;
-    default: break;
-  }
-  delay(500);
-}
-
-void onRightClick() {
-  needsReset = true;
-}
-
-void onLeftLongPress() {
-  // Go to sleep
-  tft.fillScreen(TFT_BLACK);
-  tft.setTextColor(TFT_WHITE);
-  tft.setCursor(30, 55);
-  tft.print("SLEEP...");
-  delay(500);
-
-  digitalWrite(PIN_LCD_BL, HIGH);
-  gpio_hold_en((gpio_num_t)PIN_LCD_BL);
-
-  esp_sleep_enable_ext1_wakeup(1ULL << PIN_BTN_L, ESP_EXT1_WAKEUP_ANY_LOW);
-  esp_deep_sleep_start();
-}
+void onLeftClick();
+void onRightClick();
+void initFibers();
+void drawEye();
+void drawGlitch();
+void drawDigital();
+void drawHumanity();
+void drawFadeOut();
+void drawKineticText(const char* text, bool whiteBg);
 
 void setup() {
   Serial.begin(115200);
-  Serial.println("Generative Art - T-QT Pro");
+  randomSeed(analogRead(4) * millis());
 
-  gpio_hold_dis((gpio_num_t)PIN_LCD_BL);
-
-  tft.begin();
+  tft.init();
   tft.setRotation(0);
-  tft.fillScreen(TFT_BLACK);
+  tft.fillScreen(COL_BLACK);
 
-  // Splash screen
-  tft.setTextColor(TFT_CYAN);
-  tft.setTextSize(1);
-  tft.setCursor(15, 40);
-  tft.println("GENERATIVE");
-  tft.setCursor(40, 55);
-  tft.println("ART");
-  tft.setTextColor(TFT_DARKGREY);
-  tft.setCursor(5, 80);
-  tft.println("L:Mode R:Random");
-  tft.setCursor(5, 95);
-  tft.println("Hold L: Sleep");
-  delay(2000);
+  spr.createSprite(SCREEN_W, SCREEN_H);
+  spr.setColorDepth(16);
 
-  // Setup buttons
   btnLeft.attachClick(onLeftClick);
-  btnLeft.attachLongPressStart(onLeftLongPress);
   btnRight.attachClick(onRightClick);
 
-  randomSeed(analogRead(4));
-  needsReset = true;
+  initFibers();
+
+  lastFrameTime = millis();
+  lastGlitchTime = millis();
+}
+
+void initFibers() {
+  numFibers = 0;
+
+  for (int ring = 0; ring < NUM_RINGS; ring++) {
+    int fibersInRing = BASE_FIBERS + ring * 8;
+    float ringRadius = 22 + ring * 4;
+
+    for (int i = 0; i < fibersInRing && numFibers < MAX_FIBERS; i++) {
+      float baseAngle = (2.0 * PI * i) / fibersInRing;
+      baseAngle += ((random(100) - 50) / 50.0) * (PI / fibersInRing) * 0.3;
+
+      fibers[numFibers].angle = baseAngle;
+      fibers[numFibers].length = ringRadius + random(6) - 3;
+      fibers[numFibers].phase = random(1000) / 1000.0 * 2 * PI;
+      fibers[numFibers].ring = ring;
+      numFibers++;
+    }
+  }
 }
 
 void loop() {
+  unsigned long currentTime = millis();
+  float deltaTime = (currentTime - lastFrameTime) / 1000.0;
+  lastFrameTime = currentTime;
+
+  animTime += deltaTime;
+
   btnLeft.tick();
   btnRight.tick();
 
-  if (needsReset) {
-    needsReset = false;
-    frameCount = 0;
-    tft.fillScreen(TFT_BLACK);
+  switch (currentState) {
+    case STATE_EYE:
+      if (currentTime - lastGlitchTime >= GLITCH_INTERVAL && !isGlitching) {
+        isGlitching = true;
+        glitchStartTime = currentTime;
+      }
 
-    switch (currentMode) {
-      case MODE_PARTICLES:
-        initParticles();
-        break;
-      case MODE_MATRIX:
-        initMatrix();
-        break;
-      case MODE_SPIROGRAPH:
-        initSpirograph();
-        break;
-      default:
-        break;
+      if (isGlitching) {
+        if (currentTime - glitchStartTime >= GLITCH_DURATION) {
+          isGlitching = false;
+          lastGlitchTime = currentTime;
+        } else {
+          drawGlitch();
+          delay(25);
+          break;
+        }
+      }
+
+      pupilPhase += deltaTime * 0.8;
+      pupilTargetRadius = 16 + sin(pupilPhase) * 4;
+      pupilRadius += (pupilTargetRadius - pupilRadius) * 0.1;
+
+      drawEye();
+      delay(20);
+      break;
+
+    case STATE_DIGITAL:
+      drawDigital();
+      if (currentTime - stateStartTime >= TEXT_DISPLAY_TIME) {
+        currentState = STATE_FADE_OUT;
+        stateStartTime = currentTime;
+      }
+      delay(30);
+      break;
+
+    case STATE_HUMANITY:
+      drawHumanity();
+      if (currentTime - stateStartTime >= TEXT_DISPLAY_TIME) {
+        currentState = STATE_FADE_OUT;
+        stateStartTime = currentTime;
+      }
+      delay(30);
+      break;
+
+    case STATE_FADE_OUT:
+      drawFadeOut();
+      if (currentTime - stateStartTime >= FADE_DURATION) {
+        currentState = STATE_EYE;
+        lastGlitchTime = currentTime;
+      }
+      delay(20);
+      break;
+  }
+}
+
+void onLeftClick() {
+  if (currentState == STATE_EYE) {
+    currentState = STATE_DIGITAL;
+    stateStartTime = millis();
+    textAnimFrame = 0;
+    lastTextAnimTime = millis();
+  }
+}
+
+void onRightClick() {
+  if (currentState == STATE_EYE) {
+    currentState = STATE_HUMANITY;
+    stateStartTime = millis();
+    textAnimFrame = 0;
+    lastTextAnimTime = millis();
+  }
+}
+
+void drawFiber(float angle, float innerR, float outerR, float wobble) {
+  float adjustedAngle = angle + sin(animTime * 2 + wobble) * 0.03;
+
+  float cosA = cos(adjustedAngle);
+  float sinA = sin(adjustedAngle);
+
+  int x1 = CENTER_X + (int)(cosA * innerR);
+  int y1 = CENTER_Y + (int)(sinA * innerR);
+  int x2 = CENTER_X + (int)(cosA * outerR);
+  int y2 = CENTER_Y + (int)(sinA * outerR);
+
+  int segments = 4;
+  for (int s = 0; s < segments; s++) {
+    float t1 = (float)s / segments;
+    float t2 = (float)(s + 1) / segments;
+
+    int sx1 = x1 + (x2 - x1) * t1;
+    int sy1 = y1 + (y2 - y1) * t1;
+    int sx2 = x1 + (x2 - x1) * t2;
+    int sy2 = y1 + (y2 - y1) * t2;
+
+    uint16_t col;
+    if (t1 < 0.25) col = COL_CYAN_DARK;
+    else if (t1 < 0.5) col = COL_CYAN_MID;
+    else if (t1 < 0.75) col = COL_CYAN_LIGHT;
+    else col = COL_CYAN_PALE;
+
+    spr.drawLine(sx1, sy1, sx2, sy2, col);
+  }
+
+  spr.fillCircle(x2, y2, 3, COL_ORANGE_DARK);
+  spr.fillCircle(x2, y2, 2, COL_ORANGE);
+  spr.drawPixel(x2 - 1, y2 - 1, COL_CYAN_PALE);
+}
+
+void drawEye() {
+  spr.fillSprite(COL_BLACK);
+
+  for (int i = 0; i < numFibers; i++) {
+    float innerR = pupilRadius + 2 + fibers[i].ring * 0.5;
+    float outerR = fibers[i].length;
+
+    if (innerR >= outerR - 4) continue;
+
+    drawFiber(fibers[i].angle, innerR, outerR, fibers[i].phase);
+  }
+
+  int jaggedPoints = 32;
+  int prevX = 0, prevY = 0;
+
+  for (int i = 0; i <= jaggedPoints; i++) {
+    float angle = (2.0 * PI * i) / jaggedPoints;
+    float noise = sin(angle * 8 + animTime * 3) * 2 + sin(angle * 13 + animTime * 2) * 1.5;
+    float r = pupilRadius + noise;
+
+    int x = CENTER_X + (int)(cos(angle) * r);
+    int y = CENTER_Y + (int)(sin(angle) * r);
+
+    if (i > 0) {
+      spr.fillTriangle(CENTER_X, CENTER_Y, prevX, prevY, x, y, COL_BLACK);
+    }
+
+    prevX = x;
+    prevY = y;
+  }
+
+  spr.fillCircle(CENTER_X, CENTER_Y, (int)pupilRadius - 3, COL_BLACK);
+
+  for (int y = 0; y < SCREEN_H; y++) {
+    for (int x = 0; x < SCREEN_W; x++) {
+      float dx = x - CENTER_X;
+      float dy = y - CENTER_Y;
+      if (dx*dx + dy*dy > 62*62) {
+        spr.drawPixel(x, y, COL_BLACK);
+      }
     }
   }
 
-  switch (currentMode) {
-    case MODE_PLASMA:
-      drawPlasma();
+  spr.pushSprite(0, 0);
+}
+
+void drawGlitch() {
+  unsigned long elapsed = millis() - glitchStartTime;
+  float progress = (float)elapsed / GLITCH_DURATION;
+  float intensity = sin(progress * PI) * 0.8;
+
+  spr.fillSprite(COL_BLACK);
+
+  int glitchType = random(4);
+
+  switch (glitchType) {
+    case 0: {
+      spr.setTextColor(COL_WHITE);
+      int numChars = (int)(intensity * 40) + 5;
+      for (int i = 0; i < numChars; i++) {
+        int x = random(SCREEN_W);
+        int y = random(SCREEN_H);
+        char c = glitchChars[random(numGlitchChars)];
+        spr.drawChar(x, y, c, COL_WHITE, COL_BLACK, 1);
+      }
       break;
-    case MODE_PARTICLES:
-      drawParticles();
+    }
+
+    case 1: {
+      for (int y = 0; y < SCREEN_H; y += 8) {
+        if (random(100) < intensity * 100) {
+          spr.drawFastHLine(0, y, SCREEN_W, COL_WHITE);
+          for (int x = 0; x < SCREEN_W; x += 12) {
+            if (random(100) < 50) {
+              char c = glitchChars[random(numGlitchChars)];
+              spr.drawChar(x, y - 4, c, COL_BLACK, COL_WHITE, 1);
+            }
+          }
+        }
+      }
       break;
-    case MODE_MATRIX:
-      drawMatrix();
+    }
+
+    case 2: {
+      for (int x = 0; x < SCREEN_W; x += 10) {
+        int startY = random(SCREEN_H);
+        int len = random(3, 8);
+        for (int i = 0; i < len; i++) {
+          int y = (startY + i * 10) % SCREEN_H;
+          char c = random(2) ? '0' : '1';
+          uint16_t col = (i == len - 1) ? COL_WHITE : COL_CYAN_MID;
+          spr.drawChar(x, y, c, col, COL_BLACK, 1);
+        }
+      }
       break;
-    case MODE_SPIROGRAPH:
-      drawSpirograph();
+    }
+
+    case 3: {
+      int numBlocks = (int)(intensity * 8) + 2;
+      for (int i = 0; i < numBlocks; i++) {
+        int bx = random(SCREEN_W - 30);
+        int by = random(SCREEN_H - 15);
+        int bw = random(15, 40);
+        int bh = random(8, 20);
+        uint16_t col = random(2) ? COL_WHITE : COL_CYAN_MID;
+        spr.fillRect(bx, by, bw, bh, col);
+        char c = glitchChars[random(numGlitchChars)];
+        uint16_t textCol = (col == COL_WHITE) ? COL_BLACK : COL_WHITE;
+        spr.drawChar(bx + bw/2 - 3, by + bh/2 - 4, c, textCol, col, 1);
+      }
       break;
-    case MODE_WAVES:
-      drawWaves();
-      break;
+    }
   }
 
-  frameCount++;
-  delay(10);
+  int numDots = (int)(intensity * 100);
+  for (int i = 0; i < numDots; i++) {
+    spr.drawPixel(random(SCREEN_W), random(SCREEN_H), random(2) ? COL_WHITE : COL_CYAN_MID);
+  }
+
+  for (int y = 0; y < SCREEN_H; y++) {
+    for (int x = 0; x < SCREEN_W; x++) {
+      float dx = x - CENTER_X;
+      float dy = y - CENTER_Y;
+      if (dx*dx + dy*dy > 62*62) {
+        spr.drawPixel(x, y, COL_BLACK);
+      }
+    }
+  }
+
+  spr.pushSprite(0, 0);
+}
+
+void drawKineticText(const char* text, bool whiteBg) {
+  unsigned long currentTime = millis();
+
+  if (currentTime - lastTextAnimTime > 50) {
+    textAnimFrame++;
+    lastTextAnimTime = currentTime;
+  }
+
+  uint16_t bgColor = whiteBg ? COL_WHITE : COL_BLACK;
+  uint16_t textColor = whiteBg ? COL_BLACK : COL_WHITE;
+
+  spr.fillSprite(bgColor);
+
+  int len = strlen(text);
+  int charWidth = 10;
+  int charHeight = 16;
+  int totalWidth = len * charWidth;
+  int startX = (SCREEN_W - totalWidth) / 2;
+  int startY = (SCREEN_H - charHeight) / 2;
+
+  for (int i = 0; i < len; i++) {
+    float phase = (textAnimFrame * 0.15 + i * 0.5);
+    int offsetY = (int)(sin(phase) * 3);
+    int offsetX = (int)(cos(phase * 0.7) * 2);
+
+    char c = text[i];
+    if (random(100) < 5) {
+      c = glitchChars[random(numGlitchChars)];
+    }
+
+    int x = startX + i * charWidth + offsetX;
+    int y = startY + offsetY;
+
+    if (!whiteBg) {
+      spr.drawChar(x + 1, y + 1, c, COL_CYAN_DARK, bgColor, 2);
+    }
+
+    spr.drawChar(x, y, c, textColor, bgColor, 2);
+  }
+
+  for (int y = 0; y < SCREEN_H; y += 4) {
+    uint16_t lineColor = whiteBg ? 0xE71C : 0x1082;
+    spr.drawFastHLine(0, y, SCREEN_W, lineColor);
+  }
+
+  for (int y = 0; y < SCREEN_H; y++) {
+    for (int x = 0; x < SCREEN_W; x++) {
+      float dx = x - CENTER_X;
+      float dy = y - CENTER_Y;
+      if (dx*dx + dy*dy > 62*62) {
+        spr.drawPixel(x, y, COL_BLACK);
+      }
+    }
+  }
+
+  spr.pushSprite(0, 0);
+}
+
+void drawDigital() {
+  drawKineticText("DIGITAL", true);
+}
+
+void drawHumanity() {
+  drawKineticText("HUMANITY", false);
+}
+
+void drawFadeOut() {
+  unsigned long elapsed = millis() - stateStartTime;
+  float progress = (float)elapsed / FADE_DURATION;
+  if (progress > 1.0) progress = 1.0;
+
+  spr.fillSprite(COL_BLACK);
+
+  for (int i = 0; i < 20; i++) {
+    int size = (int)((1.0 - progress) * (64 - i * 3));
+    if (size > 0) {
+      uint8_t gray = (uint8_t)((20 - i) * 12 * (1.0 - progress));
+      uint16_t col = (gray >> 3) << 11 | (gray >> 2) << 5 | (gray >> 3);
+      spr.fillCircle(CENTER_X, CENTER_Y, size, col);
+    }
+  }
+
+  for (int y = 0; y < SCREEN_H; y++) {
+    for (int x = 0; x < SCREEN_W; x++) {
+      float dx = x - CENTER_X;
+      float dy = y - CENTER_Y;
+      if (dx*dx + dy*dy > 62*62) {
+        spr.drawPixel(x, y, COL_BLACK);
+      }
+    }
+  }
+
+  spr.pushSprite(0, 0);
 }
